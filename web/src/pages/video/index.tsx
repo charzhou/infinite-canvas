@@ -84,6 +84,8 @@ export default function VideoPage() {
     const audioInputRef = useRef<HTMLInputElement>(null);
     const dragDepthRef = useRef(0);
     const activeLogIdsRef = useRef<Set<string>>(new Set());
+    const viewingLogIdRef = useRef<string | null>(null);
+    const submittingRef = useRef(false);
     const config = useConfigStore((state) => state.config);
     const effectiveConfig = useEffectiveConfig();
     const updateConfig = useConfigStore((state) => state.updateConfig);
@@ -98,13 +100,13 @@ export default function VideoPage() {
     const [audioReferenceUrl, setAudioReferenceUrl] = useState("");
     const [results, setResults] = useState<GenerationResult[]>([]);
     const [logs, setLogs] = useState<GenerationLog[]>([]);
-    const [running, setRunning] = useState(false);
+    const [submitting, setSubmitting] = useState(false);
     const [logsOpen, setLogsOpen] = useState(false);
     const [settingsOpen, setSettingsOpen] = useState(false);
     const [promptDialogOpen, setPromptDialogOpen] = useState(false);
     const [assetPickerOpen, setAssetPickerOpen] = useState(false);
-    const [startedAt, setStartedAt] = useState(0);
-    const [elapsedMs, setElapsedMs] = useState(0);
+    const [submitStartedAt, setSubmitStartedAt] = useState(0);
+    const [now, setNow] = useState(() => Date.now());
     const [selectedLogIds, setSelectedLogIds] = useState<string[]>([]);
     const [previewLog, setPreviewLog] = useState<GenerationLog | null>(null);
     const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
@@ -123,16 +125,19 @@ export default function VideoPage() {
     const maxImageReferencesRef = useRef(maxImageReferences);
     maxImageReferencesRef.current = maxImageReferences;
     const canGenerate = Boolean(prompt.trim());
+    const isViewingPending = results.some((item) => item.status === "pending");
+    const waitingSince = isViewingPending ? (previewLog?.status === "pending" && !previewLog.pollingPaused && !previewLog.error ? previewLog.createdAt : submitStartedAt) : 0;
 
     useEffect(() => {
         if (modelConfig.apiFormat !== "ark") setReferences((value) => value.length > maxImageReferences ? value.slice(0, maxImageReferences) : value);
     }, [maxImageReferences, modelConfig.apiFormat]);
 
     useEffect(() => {
-        if (!running || !startedAt) return;
-        const timer = window.setInterval(() => setElapsedMs(performance.now() - startedAt), 1000);
+        if (!waitingSince) return;
+        setNow(Date.now());
+        const timer = window.setInterval(() => setNow(Date.now()), 1000);
         return () => window.clearInterval(timer);
-    }, [running, startedAt]);
+    }, [waitingSince]);
 
     useEffect(() => {
         void refreshLogs();
@@ -225,6 +230,7 @@ export default function VideoPage() {
         }
     };
     const generate = async () => {
+        if (submittingRef.current) return;
         const agentTaskId = agentTaskIdRef.current;
         agentTaskIdRef.current = undefined;
         const snapshot = buildRequestSnapshot();
@@ -232,25 +238,40 @@ export default function VideoPage() {
             if (agentTaskId) updateAgentTask(agentTaskId, { status: "failed", error: t("videoWorkbench.invalidParams") });
             return;
         }
-        setElapsedMs(0);
-        setRunning(true);
+        submittingRef.current = true;
+        const submissionId = nanoid();
+        const batchStartedAt = Date.now();
+        viewingLogIdRef.current = submissionId;
+        setSubmitting(true);
+        setSubmitStartedAt(batchStartedAt);
         if (agentTaskId) updateAgentTask(agentTaskId, { status: "running", error: undefined });
         setPreviewLog(null);
-        setResults([{ id: nanoid(), status: "pending" }]);
-        const batchStartedAt = performance.now();
-        setStartedAt(batchStartedAt);
+        setResults([{ id: submissionId, status: "pending" }]);
         try {
             const task = await createVideoGenerationTask(snapshot.config, snapshot.text, snapshot.references, { videos: snapshot.videoReferences, audios: snapshot.audioReferences });
-            const log = buildLog({ prompt: snapshot.text, model, config: snapshot.config, references: snapshot.references, videoReferences: snapshot.videoReferences, audioReferences: snapshot.audioReferences, durationMs: 0, status: "pending", task });
+            const log = buildLog({ createdAt: batchStartedAt, prompt: snapshot.text, model, config: snapshot.config, references: snapshot.references, videoReferences: snapshot.videoReferences, audioReferences: snapshot.audioReferences, durationMs: 0, status: "pending", task });
+            if (viewingLogIdRef.current === submissionId) {
+                viewingLogIdRef.current = log.id;
+                setPreviewLog(log);
+                setResults([{ id: log.id, status: "pending" }]);
+            }
             await saveLog(log, false);
             void pollGenerationLog(log, snapshot.config, agentTaskId);
         } catch (error) {
             const errorMessage = error instanceof Error ? error.message : t("workbench.generationFailed");
-            setResults([{ id: nanoid(), status: "failed", error: errorMessage }]);
+            const failedLog = buildLog({ createdAt: batchStartedAt, prompt: snapshot.text, model, config: snapshot.config, references: snapshot.references, videoReferences: snapshot.videoReferences, audioReferences: snapshot.audioReferences, durationMs: Date.now() - batchStartedAt, status: "failed", error: errorMessage });
+            if (viewingLogIdRef.current === submissionId) {
+                viewingLogIdRef.current = failedLog.id;
+                setPreviewLog(failedLog);
+                setResults([{ id: failedLog.id, status: "failed", error: errorMessage }]);
+            }
             if (agentTaskId) updateAgentTask(agentTaskId, { status: "failed", successCount: 0, failCount: 1, error: errorMessage });
-            await saveLog(buildLog({ prompt: snapshot.text, model, config: snapshot.config, references: snapshot.references, videoReferences: snapshot.videoReferences, audioReferences: snapshot.audioReferences, durationMs: performance.now() - batchStartedAt, status: "failed", error: errorMessage }));
+            await saveLog(failedLog, false);
             message.error(errorMessage);
-            setRunning(false);
+        } finally {
+            submittingRef.current = false;
+            setSubmitting(false);
+            setSubmitStartedAt(0);
         }
     };
 
@@ -260,7 +281,7 @@ export default function VideoPage() {
         processedCommandRef.current = videoCommand.nonce;
         clearVideoCommand();
         if (typeof videoCommand.prompt === "string") setPrompt(videoCommand.prompt);
-        if (videoCommand.run && running) {
+        if (videoCommand.run && submitting) {
             if (videoCommand.taskId) updateAgentTask(videoCommand.taskId, { status: "failed", error: t("videoWorkbench.busy") });
             return;
         }
@@ -268,7 +289,7 @@ export default function VideoPage() {
             agentTaskIdRef.current = videoCommand.taskId;
             setAutoRunToken((value) => value + 1);
         }
-    }, [videoCommand, clearVideoCommand, running, updateAgentTask]);
+    }, [videoCommand, clearVideoCommand, submitting, updateAgentTask]);
 
     useEffect(() => {
         if (!autoRunToken) return;
@@ -292,6 +313,8 @@ export default function VideoPage() {
 
     const retryResult = () => {
         if (previewLog?.status === "pending" && previewLog.task) {
+            viewingLogIdRef.current = previewLog.id;
+            setPreviewLog({ ...previewLog, pollingPaused: false, error: undefined });
             setResults([{ id: previewLog.id, status: "pending" }]);
             void pollGenerationLog(previewLog);
             return;
@@ -311,7 +334,7 @@ export default function VideoPage() {
             tags: [],
             source: t("videoWorkbench.source"),
             data: { url: video.url, storageKey: video.storageKey, width: video.width, height: video.height, bytes: video.bytes, mimeType: video.mimeType },
-            metadata: { source: "video-page", prompt },
+            metadata: { source: "video-page", prompt: previewLog?.prompt || prompt },
         });
         message.success(t("common.addedToAssets"));
     };
@@ -334,6 +357,7 @@ export default function VideoPage() {
     };
 
     const createSession = () => {
+        viewingLogIdRef.current = null;
         setPrompt("");
         setReferences([]);
         setVideoReferences([]);
@@ -341,8 +365,6 @@ export default function VideoPage() {
         setVideoReferenceUrl("");
         setAudioReferenceUrl("");
         setResults([]);
-        setElapsedMs(0);
-        setStartedAt(0);
         setSelectedLogIds([]);
         setPreviewLog(null);
     };
@@ -362,8 +384,9 @@ export default function VideoPage() {
             .filter((log) => selectedIds.has(log.id))
             .flatMap((log) => [log.video?.storageKey, ...log.videoReferences.map((item) => item.storageKey), ...log.audioReferences.map((item) => item.storageKey)])
             .filter((key): key is string => Boolean(key) && !retainedMediaKeys.has(key));
-        void Promise.all([deleteStoredMedia(mediaKeys), ...selectedLogIds.map((id) => logStore.removeItem(id))]).then(() => refreshLogs());
+        void Promise.all([deleteStoredMedia(mediaKeys), ...selectedLogIds.map((id) => logStore.removeItem(id))]).then(() => refreshLogs(false));
         if (previewLog && selectedLogIds.includes(previewLog.id)) {
+            viewingLogIdRef.current = null;
             setPreviewLog(null);
             setResults([]);
         }
@@ -385,16 +408,19 @@ export default function VideoPage() {
 
     const resumePendingLogs = (items: GenerationLog[]) => {
         for (const log of items) {
-            if (log.status === "pending" && log.task && !log.pollingPaused) void pollGenerationLog(log);
+            if (log.status !== "pending" || !log.task || log.pollingPaused) continue;
+            if (!viewingLogIdRef.current) {
+                viewingLogIdRef.current = log.id;
+                setPreviewLog(log);
+                setResults([{ id: log.id, status: "pending" }]);
+            }
+            void pollGenerationLog(log);
         }
     };
 
     const pollGenerationLog = async (log: GenerationLog, configOverride?: AiConfig, agentTaskId?: string) => {
         if (!log.task || activeLogIdsRef.current.has(log.id)) return;
         activeLogIdsRef.current.add(log.id);
-        setRunning(true);
-        setStartedAt((value) => value || performance.now());
-        setResults((value) => (value.length ? value : [{ id: log.id, status: "pending" }]));
         const taskConfig = buildVideoConfig({ ...effectiveConfig, ...log.config }, log.task.model || log.model);
         try {
             if (log.pollingPaused || log.error) await saveLog({ ...log, pollingPaused: false, error: undefined }, false);
@@ -411,29 +437,30 @@ export default function VideoPage() {
                 mimeType: stored.mimeType,
             };
             const completed = { ...log, status: "success" as const, pollingPaused: false, durationMs: nextVideo.durationMs, video: nextVideo, error: undefined };
-            setResults([{ id: nextVideo.id, status: "success", video: nextVideo }]);
-            setPreviewLog((current) => current?.id === log.id ? completed : current);
+            if (viewingLogIdRef.current === log.id) {
+                setResults([{ id: nextVideo.id, status: "success", video: nextVideo }]);
+                setPreviewLog(completed);
+            }
             if (agentTaskId) updateAgentTask(agentTaskId, { status: "succeeded", successCount: 1, failCount: 0, error: undefined });
-            await saveLog(completed);
+            await saveLog(completed, false);
             message.success(t("videoWorkbench.generated"));
         } catch (error) {
             const errorMessage = error instanceof Error ? error.message : t("workbench.generationFailed");
             const nextLog = { ...log, status: isVideoTaskFailed(error) ? "failed" : "pending", pollingPaused: isVideoPollingPaused(error), durationMs: Date.now() - log.createdAt, error: errorMessage } satisfies GenerationLog;
-            setResults([{ id: log.id, status: "failed", error: errorMessage }]);
-            setPreviewLog(nextLog);
+            if (viewingLogIdRef.current === log.id) {
+                setResults([{ id: log.id, status: "failed", error: errorMessage }]);
+                setPreviewLog(nextLog);
+            }
             if (agentTaskId) updateAgentTask(agentTaskId, { status: "failed", successCount: 0, failCount: 1, error: errorMessage });
             await saveLog(nextLog, false);
             message.error(errorMessage);
         } finally {
             activeLogIdsRef.current.delete(log.id);
-            if (!activeLogIdsRef.current.size) {
-                setRunning(false);
-                setStartedAt(0);
-            }
         }
     };
 
     const previewGenerationLog = (log: GenerationLog) => {
+        viewingLogIdRef.current = log.id;
         setPreviewLog(log);
         setLogsOpen(false);
         setPrompt(log.prompt);
@@ -563,7 +590,7 @@ export default function VideoPage() {
                         </div>
 
                         <div className="mt-auto pt-6">
-                            <Button type="primary" size="large" block icon={<Sparkles className="size-4" />} loading={running} disabled={!canGenerate || running} onClick={() => void generate()}>
+                            <Button type="primary" size="large" block icon={<Sparkles className="size-4" />} loading={submitting} disabled={!canGenerate || submitting} onClick={() => void generate()}>
                                 {t("workbench.generate")}
                             </Button>
                         </div>
@@ -572,7 +599,7 @@ export default function VideoPage() {
                     <div className="thin-scrollbar rounded-lg border border-stone-200 bg-card p-4 shadow-sm dark:border-stone-800 lg:min-h-0 lg:overflow-y-auto lg:p-5">
                         <div className="mb-4 flex items-center justify-between gap-3">
                             <h2 className="text-xl font-semibold">{t("workbench.results")}</h2>
-                            {running ? <Tag className="m-0 px-2 py-1">{t("workbench.waiting", { time: formatDuration(elapsedMs) })}</Tag> : null}
+                            {waitingSince ? <Tag className="m-0 px-2 py-1">{t("workbench.waiting", { time: formatDuration(Math.max(0, now - waitingSince)) })}</Tag> : null}
                         </div>
                         {results.length ? (
                             <div className="grid gap-4">
@@ -969,7 +996,7 @@ function normalizeLogConfig(log: Partial<GenerationLog>): GenerationLogConfig {
     };
 }
 
-function buildLog({ prompt, model, config, references, videoReferences, audioReferences, durationMs, status, task, video, error }: { prompt: string; model: string; config: AiConfig; references: ReferenceImage[]; videoReferences: ReferenceVideo[]; audioReferences: ReferenceAudio[]; durationMs: number; status: GenerationLog["status"]; task?: VideoGenerationTask; video?: GeneratedVideo; error?: string }): GenerationLog {
+function buildLog({ createdAt = Date.now(), prompt, model, config, references, videoReferences, audioReferences, durationMs, status, task, video, error }: { createdAt?: number; prompt: string; model: string; config: AiConfig; references: ReferenceImage[]; videoReferences: ReferenceVideo[]; audioReferences: ReferenceAudio[]; durationMs: number; status: GenerationLog["status"]; task?: VideoGenerationTask; video?: GeneratedVideo; error?: string }): GenerationLog {
     const logConfig = {
         model: config.model,
         videoModel: config.videoModel,
@@ -982,7 +1009,7 @@ function buildLog({ prompt, model, config, references, videoReferences, audioRef
     };
     return {
         id: nanoid(),
-        createdAt: Date.now(),
+        createdAt,
         title: prompt.slice(0, 12) || i18n.t("workbench.untitled"),
         prompt,
         time: new Date().toLocaleString(i18n.resolvedLanguage, { hour12: false }),
