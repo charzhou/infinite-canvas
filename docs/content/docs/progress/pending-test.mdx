@@ -22,6 +22,8 @@ description: Implemented changes that still need manual verification
 
 The current release needs manual verification in these areas:
 
+- Image model capability detection: fetching or importing models containing `nano-banana` (such as `gemini-nano-banana-3`) should default their capability to `image` so they appear in image model pickers; previously saved channels retain their saved capability until edited or re-imported.
+
 - Video workbench parallel submission: submitting a video task should only briefly lock the Generate button while creating the remote task, then unlock immediately so additional tasks can be submitted in the same tab while earlier tasks keep polling in the background. Switching between pending, completed, and failed history items should display each task's own status and elapsed time without background completions or failures overwriting the currently viewed result.
 
 - Ark Compute Access: newly discovered or imported Seedance / doubao-seedance video models default to Ark; explicit protocols take precedence and saved Cangyuan configurations are not rewritten. Only video models show Ark in the API Key dialog, refreshing preserves saved protocols, and the OIDC Seedance catalog uses Ark with unchanged scopes. Ordinary channels and non-video models cannot use Ark.

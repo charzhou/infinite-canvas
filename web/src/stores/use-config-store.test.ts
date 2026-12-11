@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { boolConfig, createModelChannel, defaultConfig, importSub2ApiChannel, isAiConfigReady, normalizeAiConfig, removeOidcChannel, resolveModelRequestConfig, selectableModelsByCapability, type AiConfig, type ModelChannel } from "./use-config-store";
+import { boolConfig, createModelChannel, defaultConfig, guessCapability, importSub2ApiChannel, isAiConfigReady, normalizeAiConfig, removeOidcChannel, resolveModelRequestConfig, selectableModelsByCapability, type AiConfig, type ModelChannel } from "./use-config-store";
 
 const configWithOidcGrokVideo = {
     channels: [
@@ -130,4 +130,8 @@ it("rejects a descriptor default that does not match the imported model capabili
             models: [{ name: "gpt-5.6-terra", capability: "text" }],
         }),
     ).toThrow("默认模型不可用");
+});
+
+it("classifies nano-banana models as image capability by default", () => {
+    expect(guessCapability("gemini-nano-banana-3")).toBe("image");
 });
